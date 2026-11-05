@@ -1,6 +1,6 @@
 """CH9329 兼容协议编解码"""
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Sequence
 from .models import CommandMeta
 
 
@@ -58,6 +58,114 @@ class CH9329Frame:
 
 
 # ──────────────────────────────────────────────
+# 0x03 Media / ACPI / Apple 功能行
+#
+# payload = [report_id] + HID 数据字节。位序取自固件 HID 描述符
+# （Openterface_KM/APP/usbd_desc.c 的 MediaKeyRepDesc），不是 CH9329
+# 原版的 usage code 语义。
+# ──────────────────────────────────────────────
+
+REPORT_ACPI = 0x01        # 1 数据字节，Generic Desktop System Control
+REPORT_CONSUMER = 0x02    # 3 数据字节，Consumer page
+REPORT_APPLE_FN = 0x03    # 1 数据字节，Apple 功能行（新增）
+
+
+@dataclass(frozen=True)
+class KeyBit:
+    """0x03 子格式中的单个 HID 位"""
+    byte: int     # HID 数据字节下标（0 对应 payload[1]）
+    mask: int     # 该字节内的位值
+    label: str    # 面板显示名
+    usage: str    # HID usage 说明
+
+    @property
+    def bit_index(self) -> int:
+        return self.mask.bit_length() - 1
+
+
+@dataclass(frozen=True)
+class MediaFormat:
+    """0x03 的一个子格式"""
+    report_id: int
+    name: str
+    data_len: int
+    bits: tuple[KeyBit, ...]
+
+
+ACPI_BITS = (
+    KeyBit(0, 0x01, "Power", "System Power Down (0x0081)"),
+    KeyBit(0, 0x02, "Sleep", "System Sleep (0x0082)"),
+    KeyBit(0, 0x04, "Wake", "System Wake Up (0x0083)"),
+)
+
+CONSUMER_BITS = (
+    # 数据字节 0（label 保持短，完整 usage 见 tooltip）
+    KeyBit(0, 0x01, "Vol +", "Volume Increment (0x00E9)"),
+    KeyBit(0, 0x02, "Vol -", "Volume Decrement (0x00EA)"),
+    KeyBit(0, 0x04, "Mute", "Mute (0x00E2)"),
+    KeyBit(0, 0x08, "Play", "Play/Pause (0x00CD)"),
+    KeyBit(0, 0x10, "Next", "Scan Next Track (0x00B5)"),
+    KeyBit(0, 0x20, "Prev", "Scan Prev Track (0x00B6)"),
+    KeyBit(0, 0x40, "Stop", "Stop (0x00B7)"),
+    KeyBit(0, 0x80, "Eject", "Eject (0x00B8)"),
+    # 数据字节 1
+    KeyBit(1, 0x01, "Mail", "AL Email Reader (0x018A)"),
+    KeyBit(1, 0x02, "Search", "AC Search (0x0221)"),
+    KeyBit(1, 0x04, "Fav", "AC Bookmarks (0x022C)"),
+    KeyBit(1, 0x08, "Home", "AC Home (0x0223)"),
+    KeyBit(1, 0x10, "Back", "AC Back (0x0224)"),
+    KeyBit(1, 0x20, "Fwd", "AC Forward (0x0225)"),
+    KeyBit(1, 0x40, "WWW Stop", "AC Stop (0x0226)"),
+    KeyBit(1, 0x80, "Refresh", "AC Refresh (0x0227)"),
+    # 数据字节 2
+    KeyBit(2, 0x01, "Media", "AL Consumer Control (0x0183)"),
+    KeyBit(2, 0x02, "Explorer", "AL Local Browser (0x0194)"),
+    KeyBit(2, 0x04, "Calc", "AL Calculator (0x0192)"),
+    KeyBit(2, 0x08, "Saver", "AL Screen Saver (0x0184)"),
+    KeyBit(2, 0x10, "My PC", "AL My Computer (0x01C4)"),
+    KeyBit(2, 0x20, "Min", "AC Minimize (0x0206)"),
+    KeyBit(2, 0x40, "Record", "Record (0x00B2)"),
+    KeyBit(2, 0x80, "Rewind", "Rewind (0x00B4)"),
+)
+
+APPLE_FN_BITS = (
+    KeyBit(0, 0x01, "F1 亮度 -", "Display Brightness Decrement (0x0070)"),
+    KeyBit(0, 0x02, "F2 亮度 +", "Display Brightness Increment (0x006F)"),
+    KeyBit(0, 0x04, "F3 调度中心", "AC Desktop Show All Windows (0x029F)"),
+    KeyBit(0, 0x08, "F4 启动台", "AC Desktop Show All Applications (0x02A2)"),
+)
+
+MEDIA_FORMATS: dict[int, MediaFormat] = {
+    f.report_id: f for f in (
+        MediaFormat(REPORT_ACPI, "ACPI 电源键", 1, ACPI_BITS),
+        MediaFormat(REPORT_CONSUMER, "Media 24-bit", 3, CONSUMER_BITS),
+        MediaFormat(REPORT_APPLE_FN, "Apple 功能行", 1, APPLE_FN_BITS),
+    )
+}
+
+
+def bits_to_bytes(bits: Sequence[KeyBit], selected: Sequence[KeyBit]) -> bytes:
+    """把勾选的位还原成 HID 数据字节"""
+    length = max((b.byte for b in bits), default=0) + 1
+    out = bytearray(length)
+    for s in selected:
+        out[s.byte] |= s.mask
+    return bytes(out)
+
+
+def media_payload(report_id: int, data: bytes) -> bytes:
+    """组装 0x03 的 payload：[report_id] + 该子格式的数据字节"""
+    fmt = MEDIA_FORMATS.get(report_id)
+    if fmt is None:
+        raise ValueError(f"未知的 report_id: 0x{report_id:02X}")
+    if len(data) != fmt.data_len:
+        raise ValueError(
+            f"{fmt.name} 需要 {fmt.data_len} 个数据字节，收到 {len(data)}"
+        )
+    return bytes([report_id]) + data
+
+
+# ──────────────────────────────────────────────
 # 命令元数据（供 UI 自动生成面板）
 # ──────────────────────────────────────────────
 
@@ -102,16 +210,25 @@ COMMAND_META: dict[int, CommandMeta] = {
     0x03: CommandMeta(
         cmd=0x03,
         name="Media/ACPI",
-        payload_desc="2 或 4 字节：ACPI=[0x01, code] | Media=[0x02, bitmap(3B)]",
+        payload_desc="2 或 4 字节：[report_id][data] — 0x01=ACPI(2B), 0x02=Media(4B), 0x03=Apple 功能行(2B)",
         resp_len=1,
         tooltip_rich="""
         <b>0x03 Media / ACPI Report</b><br>
-        媒体键 / ACPI 电源键<br>
+        payload 首字节是 HID report ID，其后是该子格式的数据字节<br>
         <table>
-        <tr><td>ACPI</td><td>data[0]=0x01, data[1]=acpi_code</td></tr>
-        <tr><td>Media</td><td>data[0]=0x02, data[1-3]=24-bit bitmap</td></tr>
+        <tr><td>ACPI</td><td>[0x01][bitmap]：bit0=Power, bit1=Sleep, bit2=Wake</td></tr>
+        <tr><td>Media</td><td>[0x02][b0][b1][b2]：24-bit Consumer 位图</td></tr>
+        <tr><td>Apple 功能行</td><td>[0x03][bitmap]：bit0=F1 亮度-, bit1=F2 亮度+, bit2=F3 调度中心, bit3=F4 启动台, bit4-7=0</td></tr>
         </table>
+        <b>释放</b>：同一 report_id 配全零数据字节<br>
+        <b>坑 1</b>：与上一帧完全相同的帧会被固件静默去重丢弃<br>
+        <b>坑 2</b>：即使帧被丢弃（去重或 report_id 非法），固件仍回 status=0x00，
+        所以 0x83 成功不代表 HID 报文真的发出去了<br>
+        <b>注</b>：ACPI 数据字节按位图转发，CH9329 原版的 0x03（Wake Up）
+        在本固件里会点亮 Power+Sleep
         """,
+        example_request=bytes.fromhex("57AB00030203010B"),
+        example_response=bytes.fromhex("57AB0083010086"),
     ),
     0x04: CommandMeta(
         cmd=0x04,
@@ -228,7 +345,15 @@ COMMAND_META: dict[int, CommandMeta] = {
         tooltip_rich="""
         <b>0x27 Get ECM IP Configuration</b><br>
         Openterface 扩展：读取 ECM 网络 IP 配置（21 字节）<br>
-        从 RAM 缓存读取，不访问 Flash
+        从 RAM 缓存读取，不访问 Flash<br>
+        <table>
+        <tr><td>Byte 0</td><td>状态码（0x00=成功）</td></tr>
+        <tr><td>Byte 1-4</td><td>Host IP（主机侧）</td></tr>
+        <tr><td>Byte 5-8</td><td>Dev IP（设备在主机侧地址）</td></tr>
+        <tr><td>Byte 9-12</td><td>子网掩码</td></tr>
+        <tr><td>Byte 13-16</td><td>Target Host IP（目标 PC）</td></tr>
+        <tr><td>Byte 17-20</td><td>Target Dev IP（设备在目标侧地址）</td></tr>
+        </table>
         """,
     ),
     0x30: CommandMeta(

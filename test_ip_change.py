@@ -115,16 +115,19 @@ async def main():
                 if response.is_response():
                     payload = response.payload
                     if len(payload) >= 21:
+                        status = payload[0]
                         host_ip = f"{payload[1]}.{payload[2]}.{payload[3]}.{payload[4]}"
-                        host_subnet = f"{payload[5]}.{payload[6]}.{payload[7]}.{payload[8]}"
-                        dev_ip = f"{payload[9]}.{payload[10]}.{payload[11]}.{payload[12]}"
-                        dev_subnet = f"{payload[13]}.{payload[14]}.{payload[15]}.{payload[16]}"
+                        dev_ip = f"{payload[5]}.{payload[6]}.{payload[7]}.{payload[8]}"
+                        subnet = f"{payload[9]}.{payload[10]}.{payload[11]}.{payload[12]}"
+                        target_host = f"{payload[13]}.{payload[14]}.{payload[15]}.{payload[16]}"
+                        target_dev = f"{payload[17]}.{payload[18]}.{payload[19]}.{payload[20]}"
 
-                        print(f"当前配置:")
+                        print(f"当前配置 (状态码 0x{status:02X}):")
                         print(f"  Host IP:     {host_ip}")
-                        print(f"  Host Subnet: {host_subnet}")
                         print(f"  Dev IP:      {dev_ip}")
-                        print(f"  Dev Subnet:  {dev_subnet}")
+                        print(f"  Subnet Mask: {subnet}")
+                        print(f"  Target Host: {target_host}")
+                        print(f"  Target Dev:  {target_dev}")
                     else:
                         print(f"❌ 响应长度不正确: {len(payload)} bytes")
                         print(f"   Payload: {payload.hex()}")
@@ -136,14 +139,16 @@ async def main():
             # 设置IP到20网段
             print("\n[4] 设置IP到20网段 (192.168.20.x)...")
 
-            # 构建payload: 子命令(1字节) + Host IP(4字节) + Host Subnet(4字节) + Dev IP(4字节) + Dev Subnet(4字节)
+            # 构建payload: 子命令(1字节) + Host IP(4) + Dev IP(4) + 子网掩码(4) + Target Host IP(4) + Target Dev IP(4)
             # 子命令 0x00 = 设置全部
             new_host_ip = [192, 168, 20, 1]
-            new_host_subnet = [255, 255, 255, 0]
             new_dev_ip = [192, 168, 20, 3]
-            new_dev_subnet = [255, 255, 255, 0]
+            new_subnet = [255, 255, 255, 0]
+            new_target_host = [192, 168, 20, 2]
+            new_target_dev = [192, 168, 20, 5]
 
-            payload = bytes([0x00]) + bytes(new_host_ip) + bytes(new_host_subnet) + bytes(new_dev_ip) + bytes(new_dev_subnet)
+            payload = (bytes([0x00]) + bytes(new_host_ip) + bytes(new_dev_ip) + bytes(new_subnet)
+                       + bytes(new_target_host) + bytes(new_target_dev))
             set_cmd = CH9329Frame(addr=0x00, cmd=0x26, payload=payload)
             cmd_bytes = set_cmd.to_bytes()
             print(f"[DEBUG] 发送设置命令: {cmd_bytes.hex()}")
@@ -178,7 +183,7 @@ async def main():
                     payload = response.payload
                     if len(payload) >= 21:
                         host_ip = f"{payload[1]}.{payload[2]}.{payload[3]}.{payload[4]}"
-                        dev_ip = f"{payload[9]}.{payload[10]}.{payload[11]}.{payload[12]}"
+                        dev_ip = f"{payload[5]}.{payload[6]}.{payload[7]}.{payload[8]}"
 
                         print(f"新配置:")
                         print(f"  Host IP: {host_ip}")

@@ -12,22 +12,75 @@ if sys.stdout is None:
 # ────────────────────────────────────────────────────────────────
 
 import asyncio
+import atexit
+import threading
 import traceback
 import faulthandler
 from pathlib import Path
-
-# 启用 faulthandler — 崩溃时输出 Python 栈到 stderr
-faulthandler.enable()
 
 # 确保 src 目录在 Python 路径中
 src_path = Path(__file__).parent
 if str(src_path) not in sys.path:
     sys.path.insert(0, str(src_path))
 
+from applog import log as _log
+atexit.register(lambda: _log("APP EXIT cleanly"))
+
+# 启用 faulthandler — 原生崩溃（SIGSEGV/SIGABRT）时把栈写入文件
+_fatal_log = None
+try:
+    _fatal_log = open(
+        src_path / "crash_fatal.log", "a", encoding="utf-8", buffering=1
+    )
+    faulthandler.enable(file=_fatal_log)
+except Exception:
+    faulthandler.enable()
+
+
+def _thread_excepthook(args):
+    _log(f"THREAD CRASH {args.thread.name if args.thread else '?'}: "
+         f"{args.exc_type.__name__}: {args.exc_value}")
+
+
+def _unraisable_hook(unraisable):
+    _log(f"UNRAISABLE {unraisable.exc_type.__name__}: {unraisable.exc_value} "
+         f"object={unraisable.object!r}")
+
+
+threading.excepthook = _thread_excepthook
+sys.unraisablehook = _unraisable_hook
+
+
+def _install_signal_logging():
+    """外部终止（SIGTERM/SIGHUP/SIGINT）时先落盘，再按默认行为退出"""
+    import os
+    import signal
+
+    def handler(signum, frame):
+        _log(f"SIGNAL {signal.Signals(signum).name} ({signum})")
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        try:
+            signal.signal(sig, handler)
+        except Exception:
+            pass
+
 from PyQt6.QtWidgets import QApplication
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QtMsgType, qInstallMessageHandler
 import qasync
 from ui.main_window import MainWindow
+
+
+def qt_message_handler(mode, context, message):
+    # QtFatalMsg 之后 Qt 会 abort；先把消息落盘以便定位原生退出原因
+    if mode == QtMsgType.QtFatalMsg:
+        _log(f"QT FATAL: {message}")
+        sys.stderr.write(f"[Qt] {message}\n")
+    elif mode == QtMsgType.QtCriticalMsg:
+        _log(f"QT CRITICAL: {message}")
+        sys.stderr.write(f"[Qt] {message}\n")
 
 
 def exception_hook(exctype, value, tb):
@@ -71,35 +124,13 @@ def asyncio_exception_handler(loop, context):
     print(f"{'='*60}\n", file=sys.stderr)
 
 
-def signal_handler(signum, frame):
-    """信号处理器 — 捕获崩溃信号并输出栈"""
-    import signal
-    sig_name = signal.Signals(signum).name
-    crash_file = Path(__file__).parent / "crash.log"
-    try:
-        with open(crash_file, "a", encoding="utf-8") as f:
-            f.write(f"\n{'='*60}\n")
-            f.write(f"收到信号: {sig_name} ({signum})\n")
-            f.write("Python 栈:\n")
-            traceback.print_stack(frame, file=f)
-            f.write(f"{'='*60}\n")
-    except Exception:
-        pass
-    print(f"\n收到信号 {sig_name}，栈信息已写入 {crash_file}", file=sys.stderr)
-    # 不退出，让 faulthandler 处理
-
-
 def main():
     """主函数"""
-    import signal
-
-    # 注册信号处理器（仅 Unix 平台支持 SIGSEGV 等）
-    if sys.platform != "win32":
-        for sig in (signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS):
-            signal.signal(sig, signal_handler)
-
+    _log("APP START")
     # 设置全局异常钩子
     sys.excepthook = exception_hook
+    qInstallMessageHandler(qt_message_handler)
+    _install_signal_logging()
 
     # 启用高 DPI 支持
     QApplication.setHighDpiScaleFactorRoundingPolicy(
@@ -110,6 +141,8 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Keymod BLE Tester")
     app.setOrganizationName("TechxArtisanStudio")
+    app.aboutToQuit.connect(lambda: _log("QT aboutToQuit"))
+    app.lastWindowClosed.connect(lambda: _log("QT lastWindowClosed"))
 
     # 设置深色主题样式
     app.setStyle("Fusion")
@@ -127,8 +160,13 @@ def main():
     window.show()
 
     # 运行事件循环
-    with loop:
-        loop.run_forever()
+    try:
+        with loop:
+            loop.run_forever()
+    except BaseException as e:
+        _log(f"EVENT LOOP EXIT with {type(e).__name__}: {e}")
+        raise
+    _log("EVENT LOOP EXITED normally")
 
 
 def _create_dark_palette():

@@ -86,9 +86,11 @@ class CommandPanel(QWidget):
         quick_cmds = [
             (0x01, "Get Info", "57 AB 00 01 00 03"),
             (0x02, "Keyboard", "57 AB 00 02 08 00 00 00 00 00 00 00 00 0C"),
-            (0x03, "Media", "57 AB 00 03 02 00 00 05"),
-            (0x04, "AbsMouse", "57 AB 00 04 07 00 00 00 00 00 00 00 0B"),
-            (0x05, "RelMouse", "57 AB 00 05 05 00 00 00 00 00 0A"),
+            (0x03, "Media Vol+", "57 AB 00 03 04 02 01 00 00 0C"),
+            (0x03, "Fn F1-", "57 AB 00 03 02 03 01 0B"),
+            (0x03, "Fn 释放", "57 AB 00 03 02 03 00 0A"),
+            (0x04, "AbsMouse", "57 AB 00 04 07 00 00 00 00 00 00 00 0D"),
+            (0x05, "RelMouse", "57 AB 00 05 05 00 00 00 00 00 0C"),
         ]
 
         for cmd, name, hex_data in quick_cmds:

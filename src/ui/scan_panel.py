@@ -257,17 +257,21 @@ class ScanPanel(QWidget):
             self._status_label.setText("已停止")
             self.stop_requested.emit()
 
+    def _can_connect(self, dev: DeviceInfo) -> bool:
+        """已连接的设备不再触发连接，避免重复建链"""
+        return not (self._connected and dev.address == self._connected_address)
+
     def _on_row_double_clicked(self, index):
         """双击行 → 连接"""
         dev = self._model.get_device_at(index.row())
-        if dev:
+        if dev and self._can_connect(dev):
             self.connect_requested.emit(dev.address)
 
     def _on_row_clicked(self, index):
         """单击行 — 如果点击的是操作列（第3列），触发连接"""
         if index.column() == 3:
             dev = self._model.get_device_at(index.row())
-            if dev:
+            if dev and self._can_connect(dev):
                 self.connect_requested.emit(dev.address)
 
     def _on_context_menu(self, pos):
