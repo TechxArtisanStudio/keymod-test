@@ -166,6 +166,7 @@ pip install -r requirements.txt
 | PyQt6 | ≥6.6 | GUI 框架 |
 | bleak | ≥0.22 | BLE 通信（跨平台） |
 | qasync | ≥0.11 | asyncio 与 Qt 事件循环集成 |
+| paramiko | ≥3.4 | SSH 连接测试 |
 
 ### 开发依赖
 

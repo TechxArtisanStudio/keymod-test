@@ -1,5 +1,7 @@
 """主窗口"""
 import sys
+import asyncio
+import traceback
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QStatusBar, QMenuBar, QMenu, QTabWidget
@@ -10,14 +12,18 @@ from ui.scan_panel import ScanPanel
 from ui.command_panel import CommandPanel
 from ui.ble_name_panel import BLENamePanel
 from ui.ecm_test_panel import ECMTestPanel
+from ui.ssh_test_panel import SSHTestPanel
+from ui.media_key_panel import MediaKeyPanel
+from ui.ble_net_panel import BLENetPanel
 from ui.widgets import StatusBadge
 from ble.scanner import BLEScanner
 from ble.client import BLEClient
+from ble.eth_tunnel import BleEthTunnel
 from protocol import CH9329Frame, DeviceInfo, ConnectionHistoryEntry
 from config import MAX_HISTORY_ENTRIES
 from PyQt6.QtCore import QSettings
 from config import APP_ORG, APP_NAME
-import asyncio
+from applog import log as _applog
 
 
 class MainWindow(QMainWindow):
@@ -32,6 +38,7 @@ class MainWindow(QMainWindow):
         self._scanner = BLEScanner()
         self._client = BLEClient()
         self._scan_task = None
+        self._connecting = False
 
         # 连接历史
         self._history: list[ConnectionHistoryEntry] = []
@@ -44,6 +51,12 @@ class MainWindow(QMainWindow):
 
         # 加载历史到扫描面板
         self._scan_panel.set_history(self._history)
+
+        # 主线程心跳：进程若被原生杀死，app.log 最后一行即为最后一次存活时间
+        self._heartbeat = QTimer(self)
+        self._heartbeat.setInterval(5000)
+        self._heartbeat.timeout.connect(lambda: _applog("alive"))
+        self._heartbeat.start()
 
     def _setup_ui(self):
         central = QWidget()
@@ -93,7 +106,25 @@ class MainWindow(QMainWindow):
         self._ecm_test_panel = ECMTestPanel()
         self._tab_widget.addTab(self._ecm_test_panel, "ECM 网络")
 
+        # Tab 3: SSH 连接测试
+        self._ssh_test_panel = SSHTestPanel()
+        self._tab_widget.addTab(self._ssh_test_panel, "SSH 测试")
+
+        # Tab 4: 媒体键 / Apple 功能行
+        self._media_panel = MediaKeyPanel()
+        self._tab_widget.addTab(self._media_panel, "媒体键")
+
+        # Tab 5: BLE-Eth 网络（能力查询 / 链路回环 / ICMP ping / 隧道）
+        self._ble_net_panel = BLENetPanel()
+        self._tab_widget.addTab(self._ble_net_panel, "BLE 网络")
+
         layout.addWidget(self._tab_widget, stretch=1)
+
+        # 隧道必须在所有面板之后建立：它要把日志回调指向 BLE 网络面板
+        self._tunnel = BleEthTunnel(self._client, log=self._ble_net_panel.log_message)
+        self._ble_net_panel.attach(self._tunnel)
+        self._ssh_test_panel.set_tunnel(self._tunnel)
+        self._ecm_test_panel.set_tunnel(self._tunnel)
 
         # 菜单栏
         self._setup_menubar()
@@ -165,12 +196,20 @@ class MainWindow(QMainWindow):
         # ECM 测试面板信号
         self._ecm_test_panel.send_requested.connect(self._on_send_requested)
 
+        # ECM 配置中的 Target PC IP 同步给 SSH 测试页
+        self._ecm_test_panel.target_ip_updated.connect(self._ssh_test_panel.set_target_ip)
+
+        # 媒体键面板信号
+        self._media_panel.send_requested.connect(self._on_send_requested)
+
         # BLE 客户端信号 — 信号桥已处理线程安全，直接用默认连接
         self._client.connected.connect(self._on_connected)
         self._client.disconnected.connect(self._on_disconnected)
         self._client.response_received.connect(self._on_response_received)
         self._client.error_occurred.connect(self._on_error)
         self._client.debug_info.connect(self._on_debug_info)
+        # BLE-Eth 需要原始字节流：DATA 帧会被 MTU 切开，整帧解析会丢片
+        self._client.raw_received.connect(self._on_raw_received)
 
     # ──────────────────────────────────────────────
     # 扫描相关
@@ -199,10 +238,13 @@ class MainWindow(QMainWindow):
         asyncio.create_task(self._do_disconnect())
 
     async def _do_disconnect(self):
-        """执行断开（异步）"""
+        """执行断开（异步），UI 由 disconnected 信号统一恢复"""
+        self._status_badge.set_state("Disconnecting...", "#DCDCAA")
         try:
             await self._client.disconnect()
         except Exception as e:
+            _applog(f"BLE disconnect task error: {type(e).__name__}: {e}")
+            self._on_disconnected()
             self._on_error(f"断开异常: {str(e)}")
 
     # ──────────────────────────────────────────────
@@ -220,6 +262,10 @@ class MainWindow(QMainWindow):
         因为在 macOS 上 CoreBluetooth 的操作使用后台线程，
         在此期间发射 Qt 信号会导致线程冲突和 segfault。
         """
+        if self._connecting or self._client.is_connected:
+            # 已连接或正在连接时忽略重复请求，避免同时对同一设备建链
+            return
+        self._connecting = True
         try:
             self._status_badge.set_state("Connecting...", "#DCDCAA")
             self._scan_panel.set_connected(True)
@@ -245,22 +291,37 @@ class MainWindow(QMainWindow):
             self._status_badge.set_state("Disconnected", "#F44747")
             self._scan_panel.set_connected(False)
             self._on_error(f"连接异常: {str(e)}")
+        finally:
+            self._connecting = False
+
+    def _on_raw_received(self, data: bytes):
+        """把原始 notify 字节交给 BLE-Eth 隧道解析器"""
+        try:
+            self._tunnel.feed(data)
+        except Exception as e:
+            print(f"BLE-Eth feed error: {e}", file=sys.stderr)
 
     def _on_connected(self):
         """连接成功"""
         # 使用缓存的设备地址，避免访问 BleakClient
         addr = self._client.device_address or "Unknown"
+        _applog(f"BLE connected: {addr}")
 
         try:
             self._status_badge.set_state(f"Connected: {addr}", "#4EC9B0")
             self._scan_panel.set_connected(True, addr)
             self._ble_name_panel.set_connection_state(True)
             self._ecm_test_panel.set_connection_state(True)
+            self._media_panel.set_connection_state(True)
+            self._ble_net_panel.set_connection_state(True)
+            self._ssh_test_panel.set_ble_connected(True)
 
             # 日志提示
             self._command_panel.append_sys(f"已连接到 {addr}")
             self._ble_name_panel.append_sys(f"已连接到 {addr}")
             self._ecm_test_panel.append_sys(f"已连接到 {addr}")
+            self._media_panel.append_sys(f"已连接到 {addr}")
+            self._ble_net_panel.append_sys(f"已连接到 {addr}")
 
             # 保存到历史
             self._save_to_history(addr)
@@ -269,16 +330,23 @@ class MainWindow(QMainWindow):
 
     def _on_disconnected(self):
         """断开连接"""
+        _applog("BLE disconnected (UI update)")
         try:
+            self._tunnel.abort("BLE 链路断开")
             self._status_badge.set_state("Disconnected", "#F44747")
             self._scan_panel.set_connected(False)
             self._ble_name_panel.set_connection_state(False)
             self._ecm_test_panel.set_connection_state(False)
+            self._media_panel.set_connection_state(False)
+            self._ble_net_panel.set_connection_state(False)
+            self._ssh_test_panel.set_ble_connected(False)
 
             # 日志提示
             self._command_panel.append_sys("连接已断开")
             self._ble_name_panel.append_sys("连接已断开")
             self._ecm_test_panel.append_sys("连接已断开")
+            self._media_panel.append_sys("连接已断开")
+            self._ble_net_panel.append_sys("连接已断开")
         except Exception as e:
             # 避免在 UI 更新时崩溃
             print(f"_on_disconnected error: {e}", file=sys.stderr)
@@ -289,6 +357,7 @@ class MainWindow(QMainWindow):
 
     def _on_send_requested(self, data: bytes):
         """发送数据"""
+        _applog(f"TX request raw={data.hex().upper()}")
         try:
             frame = CH9329Frame.from_bytes(data)
             task = asyncio.create_task(self._do_send(frame))
@@ -328,10 +397,16 @@ class MainWindow(QMainWindow):
                 tx_uuid = "?"
             self._on_debug_info(f"发送 {len(data)} 字节到 {tx_uuid}")
 
-            # 检查是否是名称修改命令（0x23）
+            # 0x23 名称修改会让设备重启；0x26 写入 ECM IP 后固件会擦写
+            # Flash 并重新枚举 USB 网卡。两者都会让 BLE 链路短暂不稳定。
             is_name_change = (frame.cmd == 0x23)
+            is_ecm_ip_set = (frame.cmd == 0x26)
 
+            import time
+            t0 = time.perf_counter()
             success = await self._client.send(frame)
+            _applog(f"TX done cmd=0x{frame.cmd:02X} success={success} "
+                    f"took={(time.perf_counter() - t0) * 1000:.0f}ms")
 
             if success:
                 if is_name_change:
@@ -340,6 +415,12 @@ class MainWindow(QMainWindow):
                     # 延迟显示成功消息，避免在 BLE 操作后立即更新 UI
                     from PyQt6.QtCore import QTimer
                     QTimer.singleShot(100, lambda: self._on_debug_info("✓ 名称修改命令已发送，设备正在重启..."))
+                elif is_ecm_ip_set:
+                    # 禁用轮询 5 秒，避开 Flash 写入 + USB 重新枚举窗口；
+                    # 期间访问 BleakClient 连接状态在 macOS 上可能导致闪退。
+                    self._client.disable_polling_for(5.0)
+                    from PyQt6.QtCore import QTimer
+                    QTimer.singleShot(100, lambda: self._on_debug_info("✓ ECM IP 已写入，设备正在重新枚举网卡..."))
                 else:
                     self._on_debug_info("✓ 发送成功")
             else:
@@ -357,6 +438,7 @@ class MainWindow(QMainWindow):
         所有 UI 更新用 try/except 包裹，防止任何异常导致闪退。
         对于名称修改命令的响应，延迟处理，避免在 BLE 操作期间更新 UI。
         """
+        _applog(f"RX cmd=0x{frame.cmd:02X} len={len(frame.payload)}")
         try:
             # 检查是否是名称修改命令的响应（0x23 | 0x80 = 0xA3）
             is_name_change_response = ((frame.cmd & 0x7F) == 0x23)
@@ -381,6 +463,7 @@ class MainWindow(QMainWindow):
                 self._command_panel.append_rx(data)
                 self._ble_name_panel.append_rx(data)
                 self._ecm_test_panel.append_rx(data)
+                self._media_panel.append_rx(data)
                 self._parse_response(frame)
         except Exception as e:
             # 捕获所有异常，防止响应处理导致闪退
@@ -392,6 +475,7 @@ class MainWindow(QMainWindow):
             self._command_panel.append_rx(data)
             self._ble_name_panel.append_rx(data)
             self._ecm_test_panel.append_rx(data)
+            self._media_panel.append_rx(data)
 
             # 解析响应
             frame = CH9329Frame.from_bytes(data)
@@ -439,9 +523,12 @@ class MainWindow(QMainWindow):
 
     def _on_error(self, msg: str):
         """错误处理"""
+        _applog(f"ERROR: {msg}")
         self._command_panel.append_err(msg)
         self._ble_name_panel.append_err(msg)
         self._ecm_test_panel.append_err(msg)
+        self._media_panel.append_err(msg)
+        self._ble_net_panel.append_err(msg)
         self._status_badge.set_state("Error", "#F44747")
 
     def _on_debug_info(self, msg: str):
@@ -449,6 +536,8 @@ class MainWindow(QMainWindow):
         self._command_panel.append_sys(f"[BLE] {msg}")
         self._ble_name_panel.append_sys(f"[BLE] {msg}")
         self._ecm_test_panel.append_sys(f"[BLE] {msg}")
+        self._media_panel.append_sys(f"[BLE] {msg}")
+        self._ble_net_panel.append_sys(f"[BLE] {msg}")
 
     # ──────────────────────────────────────────────
     # 历史管理
@@ -525,11 +614,22 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         """窗口关闭时清理"""
-        # 取消所有待处理的异步任务
-        if self._scan_task and not self._scan_task.done():
-            self._scan_task.cancel()
+        try:
+            if self._scan_task and not self._scan_task.done():
+                self._scan_task.cancel()
 
-        asyncio.create_task(self._cleanup())
+            self._ssh_test_panel.shutdown()
+
+            # PyQt6 中 closeEvent 抛出任何异常都会走 qFatal 直接 abort，
+            # 因此这里必须自行兜底（例如事件循环未运行时不能 create_task）。
+            try:
+                loop = asyncio.get_event_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None and loop.is_running():
+                loop.create_task(self._cleanup())
+        except Exception:
+            traceback.print_exc()
         event.accept()
 
     async def _cleanup(self):
